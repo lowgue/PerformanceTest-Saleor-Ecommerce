@@ -1,0 +1,505 @@
+version: "3.9"
+
+# =============================================================================
+# Saleor E-commerce — Ambiente de Testes Completo
+# =============================================================================
+# Uso:
+#   docker compose up -d              → sobe tudo
+#   docker compose --profile testing up → sobe com ferramentas de teste
+#   make help                         → lista todos os comandos disponíveis
+# =============================================================================
+
+networks:
+  saleor-test-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  postgres_data:
+  redis_data:
+  media_volume:
+  static_volume:
+  influxdb_data:
+  grafana_data:
+  prometheus_data:
+  gatling_results:
+  jmeter_results:
+
+# =============================================================================
+# BACKEND
+# =============================================================================
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — Banco de dados principal
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    container_name: saleor_postgres
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    environment:
+      POSTGRES_DB: saleor
+      POSTGRES_USER: saleor
+      POSTGRES_PASSWORD: saleor_pass
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saleor -d saleor"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      - "com.saleor.service=database"
+      - "com.saleor.env=testing"
+
+  # ---------------------------------------------------------------------------
+  # Redis — Cache e broker de tarefas
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: saleor_redis
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    labels:
+      - "com.saleor.service=cache"
+
+  # ---------------------------------------------------------------------------
+  # Saleor API — Backend GraphQL principal
+  # ---------------------------------------------------------------------------
+  saleor-api:
+    image: ghcr.io/saleor/saleor:3.20
+    container_name: saleor_api
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - media_volume:/app/media
+      - static_volume:/app/static
+      - ./backend/custom-settings.py:/app/saleor/custom_settings.py:ro
+    environment:
+      DATABASE_URL: postgres://saleor:saleor_pass@postgres:5432/saleor
+      CELERY_BROKER_URL: redis://redis:6379/0
+      SECRET_KEY: "dev-secret-key-change-in-production-1234567890"
+      DEBUG: "True"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,saleor-api,nginx"
+      ALLOWED_CLIENT_HOSTS: "localhost,127.0.0.1"
+      ENABLE_DEBUG_TOOLBAR: "False"
+      DEFAULT_CHANNEL_SLUG: "default-channel"
+      RSA_PRIVATE_KEY: ""
+      EMAIL_URL: "smtp://mailhog:1025"
+      JAEGER_AGENT_HOST: jaeger
+      JAEGER_AGENT_PORT: 6831
+      OTEL_EXPORTER_JAEGER_AGENT_HOST: jaeger
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    labels:
+      - "com.saleor.service=api"
+
+  # ---------------------------------------------------------------------------
+  # Celery Worker — Tarefas assíncronas
+  # ---------------------------------------------------------------------------
+  celery:
+    image: ghcr.io/saleor/saleor:3.20
+    container_name: saleor_celery
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    command: celery -A saleor --app=saleor.celeryconf:app worker --loglevel=info -c 4
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://saleor:saleor_pass@postgres:5432/saleor
+      CELERY_BROKER_URL: redis://redis:6379/0
+      SECRET_KEY: "dev-secret-key-change-in-production-1234567890"
+      EMAIL_URL: "smtp://mailhog:1025"
+    labels:
+      - "com.saleor.service=worker"
+
+  # ---------------------------------------------------------------------------
+  # Celery Beat — Agendador de tarefas
+  # ---------------------------------------------------------------------------
+  celery-beat:
+    image: ghcr.io/saleor/saleor:3.20
+    container_name: saleor_celery_beat
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    command: celery -A saleor --app=saleor.celeryconf:app beat --loglevel=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://saleor:saleor_pass@postgres:5432/saleor
+      CELERY_BROKER_URL: redis://redis:6379/0
+      SECRET_KEY: "dev-secret-key-change-in-production-1234567890"
+    labels:
+      - "com.saleor.service=scheduler"
+
+  # ---------------------------------------------------------------------------
+  # Mailhog — Captura de e-mails para testes
+  # ---------------------------------------------------------------------------
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: saleor_mailhog
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "1025:1025"   # SMTP
+      - "8025:8025"   # Web UI
+    labels:
+      - "com.saleor.service=mail"
+
+  # ---------------------------------------------------------------------------
+  # Jaeger — Rastreamento distribuído
+  # ---------------------------------------------------------------------------
+  jaeger:
+    image: jaegertracing/all-in-one:1.55
+    container_name: saleor_jaeger
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "5775:5775/udp"
+      - "6831:6831/udp"
+      - "6832:6832/udp"
+      - "5778:5778"
+      - "16686:16686"   # Web UI
+      - "14268:14268"
+      - "14250:14250"
+    environment:
+      COLLECTOR_ZIPKIN_HTTP_PORT: 9411
+      SPAN_STORAGE_TYPE: memory
+    labels:
+      - "com.saleor.service=tracing"
+
+  # =============================================================================
+  # FRONTEND
+  # =============================================================================
+
+  # ---------------------------------------------------------------------------
+  # Saleor Storefront — Loja virtual Next.js
+  # ---------------------------------------------------------------------------
+  storefront:
+    image: node:20-alpine
+    container_name: saleor_storefront
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    working_dir: /app
+    volumes:
+      - ./frontend/storefront:/app
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URI: http://localhost:8000/graphql/
+      NEXT_PUBLIC_STOREFRONT_URL: http://localhost:3000
+    command: >
+      sh -c "
+        if [ ! -f package.json ]; then
+          echo 'Clonando storefront...'
+          apk add --no-cache git &&
+          git clone --depth=1 https://github.com/saleor/storefront.git . &&
+          npm install --legacy-peer-deps
+        fi
+        npm run dev
+      "
+    depends_on:
+      - saleor-api
+    labels:
+      - "com.saleor.service=storefront"
+
+  # ---------------------------------------------------------------------------
+  # Saleor Dashboard — Painel administrativo
+  # ---------------------------------------------------------------------------
+  dashboard:
+    image: ghcr.io/saleor/saleor-dashboard:3.20
+    container_name: saleor_dashboard
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "9000:80"
+    environment:
+      API_URI: http://localhost:8000/graphql/
+      APP_MOUNT_URI: /dashboard/
+    depends_on:
+      - saleor-api
+    labels:
+      - "com.saleor.service=dashboard"
+
+  # ---------------------------------------------------------------------------
+  # Nginx — Proxy reverso
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:alpine
+    container_name: saleor_nginx
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - static_volume:/app/static:ro
+      - media_volume:/app/media:ro
+    depends_on:
+      - saleor-api
+      - storefront
+      - dashboard
+    labels:
+      - "com.saleor.service=proxy"
+
+  # =============================================================================
+  # MONITORAMENTO
+  # =============================================================================
+
+  # ---------------------------------------------------------------------------
+  # InfluxDB — Banco de séries temporais para métricas de teste
+  # ---------------------------------------------------------------------------
+  influxdb:
+    image: influxdb:2.7-alpine
+    container_name: saleor_influxdb
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+      - ./monitoring/influxdb:/etc/influxdb2
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: adminpassword
+      DOCKER_INFLUXDB_INIT_ORG: saleor-tests
+      DOCKER_INFLUXDB_INIT_BUCKET: k6-metrics
+      DOCKER_INFLUXDB_INIT_RETENTION: 30d
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: "saleor-test-token-12345"
+    labels:
+      - "com.saleor.service=metrics-db"
+
+  # ---------------------------------------------------------------------------
+  # Prometheus — Coleta de métricas dos serviços
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: saleor_prometheus
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+      - "--web.enable-lifecycle"
+    labels:
+      - "com.saleor.service=prometheus"
+
+  # ---------------------------------------------------------------------------
+  # Grafana — Dashboards de visualização
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: saleor_grafana
+    restart: unless-stopped
+    networks:
+      - saleor-test-net
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_FEATURE_TOGGLES_ENABLE: "newNavigation"
+      GF_INSTALL_PLUGINS: "grafana-clock-panel,grafana-piechart-panel"
+    depends_on:
+      - influxdb
+      - prometheus
+    labels:
+      - "com.saleor.service=grafana"
+
+  # =============================================================================
+  # FERRAMENTAS DE TESTE (profile: testing)
+  # =============================================================================
+
+  # ---------------------------------------------------------------------------
+  # k6 — Testes de carga modernos (CLI + métricas para InfluxDB)
+  # ---------------------------------------------------------------------------
+  k6:
+    image: grafana/k6:0.48.0
+    container_name: saleor_k6
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    volumes:
+      - ./tests/k6:/scripts
+      - ./reports/k6:/results
+    environment:
+      K6_INFLUXDB_ADDR: http://influxdb:8086
+      K6_INFLUXDB_TOKEN: saleor-test-token-12345
+      K6_INFLUXDB_ORGANIZATION: saleor-tests
+      K6_INFLUXDB_BUCKET: k6-metrics
+      BASE_URL: http://saleor-api:8000
+    command: run --out xk6-influxdb /scripts/saleor-load-test.js
+    depends_on:
+      - saleor-api
+      - influxdb
+    labels:
+      - "com.saleor.service=k6"
+
+  # ---------------------------------------------------------------------------
+  # JMeter — Testes de carga tradicionais com interface gráfica
+  # ---------------------------------------------------------------------------
+  jmeter:
+    build:
+      context: ./tests/jmeter
+      dockerfile: Dockerfile
+    container_name: saleor_jmeter
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    ports:
+      - "4445:4445"   # JMeter server port
+    volumes:
+      - ./tests/jmeter:/jmeter/tests
+      - jmeter_results:/jmeter/results
+    environment:
+      JVM_ARGS: "-Xmn256m -Xms512m -Xmx1g"
+      BASE_URL: saleor-api
+      BASE_PORT: "8000"
+    labels:
+      - "com.saleor.service=jmeter"
+
+  # ---------------------------------------------------------------------------
+  # Gatling — Testes de desempenho com Scala DSL (relatórios HTML avançados)
+  # ---------------------------------------------------------------------------
+  gatling:
+    build:
+      context: ./tests/gatling
+      dockerfile: Dockerfile
+    container_name: saleor_gatling
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    volumes:
+      - ./tests/gatling/src:/gatling/user-files
+      - gatling_results:/gatling/results
+      - ./reports/gatling:/gatling/reports
+    environment:
+      JAVA_OPTS: "-Xmx1g"
+      BASE_URL: http://saleor-api:8000
+      GRAPHQL_URL: http://saleor-api:8000/graphql/
+    labels:
+      - "com.saleor.service=gatling"
+
+  # ---------------------------------------------------------------------------
+  # Locust — Testes de carga em Python com UI web
+  # ---------------------------------------------------------------------------
+  locust:
+    image: locustio/locust:2.20.1
+    container_name: saleor_locust
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    ports:
+      - "8089:8089"   # Web UI
+    volumes:
+      - ./tests/locust:/mnt/locust
+    command: -f /mnt/locust/locustfile.py --host=http://saleor-api:8000 --web-host=0.0.0.0
+    depends_on:
+      - saleor-api
+    labels:
+      - "com.saleor.service=locust"
+
+  # ---------------------------------------------------------------------------
+  # Artillery — Testes de carga via YAML (cloud-ready)
+  # ---------------------------------------------------------------------------
+  artillery:
+    image: artilleryio/artillery:2.0.14
+    container_name: saleor_artillery
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    volumes:
+      - ./tests/artillery:/scripts
+      - ./reports/artillery:/reports
+    working_dir: /scripts
+    command: run --output /reports/report.json saleor-test.yml
+    depends_on:
+      - saleor-api
+    labels:
+      - "com.saleor.service=artillery"
+
+  # ---------------------------------------------------------------------------
+  # Pytest — Testes funcionais e de integração da API GraphQL
+  # ---------------------------------------------------------------------------
+  pytest:
+    build:
+      context: ./tests/pytest
+      dockerfile: Dockerfile
+    container_name: saleor_pytest
+    profiles: ["testing"]
+    networks:
+      - saleor-test-net
+    volumes:
+      - ./tests/pytest:/tests
+      - ./reports/pytest:/reports
+    environment:
+      SALEOR_API_URL: http://saleor-api:8000/graphql/
+      SALEOR_ADMIN_EMAIL: admin@example.com
+      SALEOR_ADMIN_PASSWORD: admin
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: pytest /tests -v --html=/reports/report.html --self-contained-html -x
+    depends_on:
+      saleor-api:
+        condition: service_healthy
+    labels:
+      - "com.saleor.service=pytest"

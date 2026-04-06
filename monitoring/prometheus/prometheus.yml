@@ -1,0 +1,56 @@
+# =============================================================================
+# Prometheus — Configuração de coleta de métricas
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  # Auto-monitoramento do Prometheus
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Saleor API (se expor métricas Prometheus)
+  - job_name: "saleor-api"
+    static_configs:
+      - targets: ["saleor-api:8000"]
+    metrics_path: "/metrics/"
+    scrape_interval: 30s
+
+  # PostgreSQL via postgres_exporter
+  - job_name: "postgres"
+    static_configs:
+      - targets: ["postgres:5432"]
+    scrape_interval: 30s
+
+  # Redis via redis_exporter
+  - job_name: "redis"
+    static_configs:
+      - targets: ["redis:6379"]
+    scrape_interval: 15s
+
+  # Celery via flower (se disponível)
+  - job_name: "celery"
+    static_configs:
+      - targets: ["celery:5555"]
+    scrape_interval: 30s
+    honor_labels: true
+
+  # InfluxDB métricas internas
+  - job_name: "influxdb"
+    static_configs:
+      - targets: ["influxdb:8086"]
+    metrics_path: "/metrics"
+    scrape_interval: 30s
+
+  # Nginx via nginx-prometheus-exporter (se configurado)
+  - job_name: "nginx"
+    static_configs:
+      - targets: ["nginx:9113"]
+    scrape_interval: 15s

@@ -1,0 +1,43 @@
+# Ambiente
+.env
+*.env.local
+
+# Relatórios gerados
+reports/k6/*
+reports/jmeter/*
+reports/gatling/*
+reports/locust/*
+reports/artillery/*
+reports/pytest/*
+reports/index.html
+!reports/.gitkeep
+
+# Frontend (auto-clonado)
+frontend/storefront/
+
+# Docker volumes locais
+postgres_data/
+redis_data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+.next/
+
+# Java / Gatling
+*.class
+*.jar
+target/
+.gradle/
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

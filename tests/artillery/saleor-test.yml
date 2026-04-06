@@ -1,0 +1,191 @@
+# =============================================================================
+# Artillery — Testes de carga para Saleor GraphQL API
+# =============================================================================
+# Uso:
+#   docker compose run --rm artillery
+# Relatório: reports/artillery/report.html
+# =============================================================================
+
+config:
+  target: "http://saleor-api:8000"
+  http:
+    timeout: 30
+    pool: 10
+
+  # Fases do teste
+  phases:
+    - name: "Warm-up"
+      duration: 60
+      arrivalRate: 2
+      rampTo: 10
+    - name: "Carga normal"
+      duration: 300
+      arrivalRate: 10
+    - name: "Pico"
+      duration: 120
+      arrivalRate: 10
+      rampTo: 50
+    - name: "Estabilização"
+      duration: 60
+      arrivalRate: 50
+    - name: "Ramp down"
+      duration: 60
+      arrivalRate: 50
+      rampTo: 2
+
+  # Variáveis globais
+  variables:
+    channel: "default-channel"
+    adminEmail: "admin@example.com"
+    adminPassword: "admin"
+
+  # Métricas e alertas
+  ensure:
+    p95: 2000      # 95% das requisições em menos de 2s
+    p99: 5000      # 99% das requisições em menos de 5s
+    maxErrorRate: 5 # Máximo 5% de erros
+
+  # Plugin de relatório
+  plugins:
+    expect: {}
+    metrics-by-endpoint: {}
+
+scenarios:
+  # ---------------------------------------------------------------------------
+  # Cenário 1: Navegação anônima (peso: 6 = 60%)
+  # ---------------------------------------------------------------------------
+  - name: "Navegação anônima"
+    weight: 6
+    flow:
+      # Lista de produtos
+      - post:
+          url: "/graphql/"
+          headers:
+            Content-Type: "application/json"
+          json:
+            query: |
+              query Products($first: Int!, $channel: String!) {
+                products(first: $first, channel: $channel) {
+                  edges {
+                    node { id name slug }
+                  }
+                  pageInfo { hasNextPage }
+                }
+              }
+            variables:
+              first: 12
+              channel: "{{ channel }}"
+          expect:
+            - statusCode: 200
+            - hasProperty: "data.products.edges"
+          capture:
+            - json: "$.data.products.edges[0].node.slug"
+              as: "productSlug"
+
+      - think: 2
+
+      # Detalhe do produto
+      - post:
+          url: "/graphql/"
+          headers:
+            Content-Type: "application/json"
+          json:
+            query: |
+              query Product($slug: String!, $channel: String!) {
+                product(slug: $slug, channel: $channel) {
+                  id name
+                  variants { id name sku quantityAvailable }
+                }
+              }
+            variables:
+              slug: "{{ productSlug }}"
+              channel: "{{ channel }}"
+          expect:
+            - statusCode: 200
+
+      - think: 3
+
+      # Categorias
+      - post:
+          url: "/graphql/"
+          headers:
+            Content-Type: "application/json"
+          json:
+            query: |
+              {
+                categories(first: 20) {
+                  edges { node { id name slug } }
+                }
+              }
+          expect:
+            - statusCode: 200
+
+      - think: 1
+
+  # ---------------------------------------------------------------------------
+  # Cenário 2: Autenticação + checkout (peso: 3 = 30%)
+  # ---------------------------------------------------------------------------
+  - name: "Fluxo de compra"
+    weight: 3
+    flow:
+      # Login
+      - post:
+          url: "/graphql/"
+          headers:
+            Content-Type: "application/json"
+          json:
+            query: |
+              mutation TokenCreate($email: String!, $password: String!) {
+                tokenCreate(email: $email, password: $password) {
+                  token
+                  errors { field message }
+                }
+              }
+            variables:
+              email: "{{ adminEmail }}"
+              password: "{{ adminPassword }}"
+          expect:
+            - statusCode: 200
+            - hasProperty: "data.tokenCreate.token"
+          capture:
+            - json: "$.data.tokenCreate.token"
+              as: "authToken"
+
+      - think: 1
+
+      # Criar checkout
+      - post:
+          url: "/graphql/"
+          headers:
+            Content-Type: "application/json"
+            Authorization: "Bearer {{ authToken }}"
+          json:
+            query: |
+              mutation CheckoutCreate($input: CheckoutCreateInput!) {
+                checkoutCreate(input: $input) {
+                  checkout { id token }
+                  errors { field message }
+                }
+              }
+            variables:
+              input:
+                channel: "{{ channel }}"
+                email: "artillery-test@example.com"
+                lines: []
+          expect:
+            - statusCode: 200
+            - hasProperty: "data.checkoutCreate.checkout.id"
+
+      - think: 2
+
+  # ---------------------------------------------------------------------------
+  # Cenário 3: Health check (peso: 1 = 10%)
+  # ---------------------------------------------------------------------------
+  - name: "Health check"
+    weight: 1
+    flow:
+      - get:
+          url: "/health/"
+          expect:
+            - statusCode: 200
+      - think: 10
